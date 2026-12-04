@@ -11,6 +11,7 @@ from services.ppt_survey_ai_service import (  # noqa: E402
     INSUFFICIENT_CONTENT_MESSAGE,
     PDF_TEXT_EXTRACTION_FAILED_MESSAGE,
     PptSurveyAiError,
+    SURVEY_QUALITY_FAILED_MESSAGE,
     _call_gemini,
     _extract_pdf_page_text,
     generate_survey_from_material,
@@ -262,6 +263,48 @@ class PptSurveyAiServiceFallbackTest(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 404)
         self.assertEqual(str(raised.exception), "not found")
         call_gemini.assert_called_once()
+
+    @patch("services.ppt_survey_ai_service.extract_document_text")
+    @patch("services.ppt_survey_ai_service._call_gemini")
+    def test_prompt_contains_quality_rules_and_user_direction(self, call_gemini, extract_document_text):
+        extract_document_text.return_value = SUFFICIENT_PDF_TEXT
+        call_gemini.return_value = {
+            "title": "T",
+            "questions": [{"id": "q1", "type": "short", "title": "你覺得內容清楚嗎？", "options": [],
+                           "score": 95, "fit_score": 90}],
+        }
+
+        draft = generate_survey_from_material(
+            "course.pdf", b"%PDF mock",
+            {"typeCounts": {"short": 1, "rating": 0}, "direction": "教學滿意度"},
+        )
+
+        prompt = call_gemini.call_args[0][0][-1]
+        self.assertIn("題目契合度評估機制", prompt)
+        self.assertIn("70 分", prompt)
+        self.assertIn("最多重新生成 3 次", prompt)
+        self.assertIn("教學滿意度", prompt)
+        # 評分等內部欄位不得出現在使用者可見的問卷
+        self.assertNotIn("score", draft["questions"][0])
+        self.assertNotIn("fit_score", draft["questions"][0])
+
+    @patch("services.ppt_survey_ai_service.extract_document_text")
+    @patch("services.ppt_survey_ai_service._call_gemini")
+    def test_quality_failed_response_is_returned_as_error(self, call_gemini, extract_document_text):
+        extract_document_text.return_value = SUFFICIENT_PDF_TEXT
+        call_gemini.return_value = {
+            "quality_failed": True,
+            "code": "SURVEY_QUALITY_NOT_MET",
+            "message": SURVEY_QUALITY_FAILED_MESSAGE,
+            "reason": "資料無法支撐 3 題滿意度評分題",
+        }
+
+        with self.assertRaises(PptSurveyAiError) as raised:
+            generate_survey_from_material("course.pdf", b"%PDF mock", {"typeCounts": {"short": 0, "rating": 3}})
+
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertIn(SURVEY_QUALITY_FAILED_MESSAGE, str(raised.exception))
+        self.assertIn("資料無法支撐", str(raised.exception))
 
     @patch("services.ppt_survey_ai_service.extract_document_text")
     @patch("services.ppt_survey_ai_service._call_gemini")
